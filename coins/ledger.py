@@ -1,13 +1,18 @@
 """The ledger: the only place a balance changes. A balance is the sum of its entries, never a stored number, so it cannot drift.
 
 Earning: 1 coin per 10 minutes watched, at most DAILY_CAP coins per UTC day per account. Giving: one coin, from a balance that
-has it, to another account, as one transaction."""
+has it, to another account, as one transaction. Buying (a theme, for its author): a price, from a balance that covers it,
+to the author, once per item. The welcome gift: WELCOME_AMOUNT coins, once per account."""
 import re
 
 SECONDS_PER_COIN = 600
 DAILY_CAP = 20
 DAY_MS = 86_400_000
 ACCOUNT_RE = re.compile(r"^[0-9a-f]{64}$")
+ITEM_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+MAX_PRICE = 1000
+WELCOME_ID = "welcome-100"
+WELCOME_AMOUNT = 100
 
 
 class CoinsError(Exception):
@@ -77,3 +82,60 @@ def give(db, giver: str, to: str, context_id: str, now_ms: int) -> int:
         tx.execute("INSERT INTO coin_ledger (account, amount, kind, counterpart, context_id, created_at)"
                    " VALUES (?, 1, 'gift_in', ?, ?, ?)", (to, giver, context_id, now_ms))
     return have - 1
+
+
+def purchase(db, buyer: str, author: str, item_id: str, price: int, now_ms: int) -> tuple[int, bool]:
+    """[price] coins from [buyer] to [author] for [item_id] (a theme: "theme:<plugin>:<theme>"). Returns (the buyer's balance
+    after, whether the buyer already owned it). Once per (buyer, item): a repeat charges nothing and says it was owned."""
+    if not isinstance(author, str) or not ACCOUNT_RE.match(author):
+        raise CoinsError("unknown_account")
+    if not isinstance(item_id, str) or not ITEM_RE.match(item_id):
+        raise CoinsError("bad_item")
+    if isinstance(price, bool) or not isinstance(price, int) or not 1 <= price <= MAX_PRICE:
+        raise CoinsError("bad_price")
+    if author == buyer:
+        raise CoinsError("self_purchase")
+    with db.transaction() as tx:
+        for account in sorted((buyer, author)):
+            _lock(tx, account)
+        have = int(tx.execute("SELECT COALESCE(SUM(amount), 0) FROM coin_ledger WHERE account = ?", (buyer,)).fetchone()[0])
+        if tx.execute("SELECT 1 FROM coin_ledger WHERE account = ? AND kind = 'buy_out' AND context_id = ?", (buyer, item_id)).fetchone():
+            return have, True
+        if have < price:
+            raise CoinsError("no_balance")
+        tx.execute("INSERT INTO coin_ledger (account, amount, kind, counterpart, context_id, created_at)"
+                   " VALUES (?, ?, 'buy_out', ?, ?, ?)", (buyer, -price, author, item_id, now_ms))
+        tx.execute("INSERT INTO coin_ledger (account, amount, kind, counterpart, context_id, created_at)"
+                   " VALUES (?, ?, 'buy_in', ?, ?, ?)", (author, price, buyer, item_id, now_ms))
+    return have - price, False
+
+
+def purchased(db, account: str) -> list[str]:
+    """The items [account] bought, oldest first: what every device of the person may activate."""
+    rows = db.execute("SELECT context_id FROM coin_ledger WHERE account = ? AND kind = 'buy_out' ORDER BY id", (account,)).fetchall()
+    return [r["context_id"] for r in rows]
+
+
+def grant_welcome(db, account: str, now_ms: int) -> bool:
+    """The welcome gift, once per account. True when this call gave it."""
+    with db.transaction() as tx:
+        _lock(tx, account)
+        if tx.execute("SELECT 1 FROM coin_ledger WHERE account = ? AND kind = 'gift' AND context_id = ?", (account, WELCOME_ID)).fetchone():
+            return False
+        tx.execute("INSERT INTO coin_ledger (account, amount, kind, context_id, created_at) VALUES (?, ?, 'gift', ?, ?)",
+                   (account, WELCOME_AMOUNT, WELCOME_ID, now_ms))
+    return True
+
+
+def pending_gift(db, account: str) -> dict | None:
+    """The oldest gift the person has not seen announced, as {"id", "amount"}; None when there is none."""
+    row = db.execute(
+        "SELECT l.context_id AS id, l.amount AS amount FROM coin_ledger l WHERE l.account = ? AND l.kind = 'gift'"
+        " AND NOT EXISTS (SELECT 1 FROM coin_notices n WHERE n.account = l.account AND n.notice_id = l.context_id)"
+        " ORDER BY l.id LIMIT 1", (account,)).fetchone()
+    return {"id": row["id"], "amount": int(row["amount"])} if row else None
+
+
+def mark_gift_seen(db, account: str, notice_id: str, now_ms: int) -> None:
+    """Records that the person saw the announcement of [notice_id] (once: a repeat changes nothing)."""
+    db.execute("INSERT INTO coin_notices (account, notice_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", (account, notice_id, now_ms))

@@ -8,6 +8,7 @@ from coins import auth, db as coins_db, ledger
 
 LOGIN_PER_HOUR = 30
 GIVE_PER_MINUTE = 60
+BUY_PER_MINUTE = 30
 MAX_BLOCK_SECONDS = 600
 
 
@@ -115,6 +116,8 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
             tx.execute("DELETE FROM coin_sessions WHERE expires_at <= ?", (now,))
             tx.execute("INSERT INTO coin_sessions (key, account, device_hash, expires_at) VALUES (?, ?, ?, ?)",
                        (key, account, device_hash, now + auth.SESSION_MS))
+        # The welcome gift: every new account, and every old one the next time it signs in, once.
+        ledger.grant_welcome(app.state.db, account, now)
         return {"session": key, "account": account}
 
     @app.get("/balance")
@@ -144,6 +147,32 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
         except ledger.CoinsError as e:
             raise HTTPException(400, e.code)
         return {"balance": left, "postTotal": ledger.post_total(app.state.db, context)}
+
+    @app.post("/purchase")
+    def purchase(body: dict, account=Depends(current_account)):
+        if not limiter.allow(account, "purchase", BUY_PER_MINUTE, 60):
+            raise HTTPException(429, "rate_limited")
+        try:
+            left, owned = ledger.purchase(app.state.db, account, body.get("to"), body.get("itemId"), body.get("price"), coins_db.now_ms())
+        except ledger.CoinsError as e:
+            raise HTTPException(400, e.code)
+        return {"balance": left, "alreadyOwned": owned}
+
+    @app.get("/purchases")
+    def purchases(account=Depends(current_account)):
+        return {"items": ledger.purchased(app.state.db, account)}
+
+    @app.get("/gift")
+    def gift(account=Depends(current_account)):
+        return {"gift": ledger.pending_gift(app.state.db, account)}
+
+    @app.post("/gift/seen")
+    def gift_seen(body: dict, account=Depends(current_account)):
+        notice = body.get("id")
+        if not isinstance(notice, str) or not 1 <= len(notice) <= 64:
+            raise HTTPException(400, "bad_gift")
+        ledger.mark_gift_seen(app.state.db, account, notice, coins_db.now_ms())
+        return {"ok": True}
 
     @app.get("/posts/{post_id}/total")
     def total(post_id: str, account=Depends(current_account)):

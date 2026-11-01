@@ -102,3 +102,25 @@ def test_concurrent_gifts_never_overspend(clean):
     assert results.count("ok") == 2
     assert ledger.balance(clean, A) == 0
     assert ledger.balance(clean, B) == 2
+
+
+def test_two_purchases_of_the_same_item_at_once_charge_once(clean):
+    give_balance(clean, A, 100)
+    results = []
+
+    def buy():
+        results.append(ledger.purchase(clean, A, B, "theme:p:t", 40, 5 * DAY))
+
+    threads = [threading.Thread(target=buy) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(owned for _, owned in results) == [False] + [True] * 5
+    assert ledger.balance(clean, A) == 60 and ledger.balance(clean, B) == 40
+
+
+def test_the_welcome_gift_is_once(clean):
+    assert ledger.grant_welcome(clean, A, 5 * DAY) is True
+    assert ledger.grant_welcome(clean, A, 6 * DAY) is False
+    assert ledger.balance(clean, A) == ledger.WELCOME_AMOUNT

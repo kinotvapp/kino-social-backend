@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS coin_ledger (
 );
 CREATE INDEX IF NOT EXISTS coin_ledger_account ON coin_ledger (account);
 CREATE INDEX IF NOT EXISTS coin_ledger_context ON coin_ledger (context_id) WHERE kind = 'gift_in';
+CREATE INDEX IF NOT EXISTS coin_ledger_buy ON coin_ledger (account, context_id) WHERE kind = 'buy_out';
+CREATE TABLE IF NOT EXISTS coin_notices (account TEXT NOT NULL, notice_id TEXT NOT NULL, seen_at BIGINT NOT NULL, PRIMARY KEY (account, notice_id));
 CREATE TABLE IF NOT EXISTS coin_blocks (block_id TEXT PRIMARY KEY, account TEXT NOT NULL, created_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS coin_daily (
     account TEXT NOT NULL,
@@ -44,7 +46,7 @@ CREATE TABLE IF NOT EXISTS coin_sessions (
 );
 """
 
-TABLES = ["coin_ledger", "coin_blocks", "coin_daily", "coin_challenges", "coin_devices", "coin_sessions"]
+TABLES = ["coin_ledger", "coin_blocks", "coin_daily", "coin_challenges", "coin_devices", "coin_sessions", "coin_notices"]
 
 
 def now_ms() -> int:
