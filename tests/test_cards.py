@@ -94,3 +94,63 @@ def test_clean_card_masks_and_refuses_adult():
     assert cards.clean_card({**GOOD, "title": "Qué mierda de final"})["title"] == "Qué xxxx de final"
     with pytest.raises(HTTPException):
         cards.clean_card({**GOOD, "title": "Videos porno gratis xxx"})
+
+
+@pytest.mark.parametrize("bad", [
+    {"route": {"name": "item\n", "args": {}}}, {"plugin": {"repo": "a/b\n", "name": "P"}},
+    {"plugin": {"repo": "a/./b", "name": "P"}}, {"plugin": {"repo": "a/b/..", "name": "P"}},
+    {"plugin": {"repo": "a/..", "name": "P"}},
+    {"title": "a\ud800b"}, {"title": "a\x00b"}, {"description": "a\x00b"}, {"description": "\udc00"},
+    {"query": "a\x00b"}, {"query": "\ud800"}, {"plugin": {"repo": None, "name": "a\x00b"}},
+    {"plugin": {"repo": None, "name": "\ud800"}},
+    {"route": {"name": "item", "args": {"k": "\ud800"}}}, {"route": {"name": "item", "args": {"k": "a\x00b"}}},
+    {"route": {"name": "item", "args": {"k": float("nan")}}}, {"route": {"name": "item", "args": {"k": float("inf")}}},
+    {"route": {"name": "item", "args": {"a\x00": "v"}}},
+])
+def test_clean_card_refuses_more(bad):
+    with pytest.raises(HTTPException) as e:
+        cards.clean_card({**GOOD, **bad})
+    assert e.value.status_code == 400 and e.value.detail == "bad_card"
+
+
+def test_clean_card_refuses_data_image_with_trailing_newline():
+    with pytest.raises(HTTPException):
+        cards.clean_card({**GOOD, "image": data_uri("image/png", png(10, 10)) + "\n"})
+
+
+def test_image_size_refuses_png_with_wrong_ihdr_length():
+    bad = bytearray(png(10, 10))
+    bad[8:12] = struct.pack(">I", 12)
+    assert cards.image_size(bytes(bad)) is None
+
+
+def test_store_image_dedupes_and_keeps_the_bytes(database):
+    data = png(50, 60)
+    first = cards.store_image(database, "image/png", data)
+    second = cards.store_image(database, "image/png", data)
+    assert first == second and len(first) == 64
+    rows = database.execute("SELECT content_type, bytes FROM media WHERE id = ?", (first,)).fetchall()
+    assert len(rows) == 1 and rows[0]["content_type"] == "image/png" and bytes(rows[0]["bytes"]) == data
+    database.execute("DELETE FROM media WHERE id = ?", (first,))
+
+
+def _row(**kw):
+    base = {"card_title": "T", "card_plugin_repo": "a/b", "card_plugin_name": "P", "card_desc": None,
+            "card_image": None, "card_route": None, "card_route_args": None, "card_query": None}
+    return {**base, **kw}
+
+
+def test_card_json_none_without_a_card():
+    assert cards.card_json(_row(card_title=None)) is None
+
+
+def test_card_json_omits_optional_fields():
+    assert cards.card_json(_row(card_plugin_repo=None)) == {"plugin": {"repo": None, "name": "P"}, "title": "T"}
+
+
+def test_card_json_full_round_trip():
+    c = cards.clean_card(GOOD)
+    out = cards.card_json(_row(card_desc=c["desc"], card_image=c["image_url"], card_route=c["route_name"],
+                               card_route_args=c["route_args"], card_query=c["query"]))
+    assert out["route"] == {"name": "item", "args": {"id": "42"}}
+    assert out["description"] == "Una maga elfa" and out["image"] == GOOD["image"] and out["query"] == "Frieren"

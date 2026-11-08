@@ -18,9 +18,9 @@ MAX_ARGS_BYTES = 1024
 
 TITLE_MAX, DESC_MAX, QUERY_MAX, NAME_MAX, URL_MAX, REPO_MAX = 120, 200, 100, 60, 500, 200
 KEYS = {"plugin", "title", "description", "image", "route", "query"}
-REPO = re.compile(r"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}(/[A-Za-z0-9._-]{1,100})*$")
-ROUTE = re.compile(r"^[A-Za-z0-9._~-]{1,64}$")
-DATA_IMAGE = re.compile(r"^data:image/(jpeg|png);base64,([A-Za-z0-9+/]+={0,2})$")
+REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}(/[A-Za-z0-9._-]{1,100})*")
+ROUTE = re.compile(r"[A-Za-z0-9._~-]{1,64}")
+DATA_IMAGE = re.compile(r"data:image/(jpeg|png);base64,([A-Za-z0-9+/]+={0,2})")
 # base64 of MAX_IMAGE_BYTES is 21848 characters; anything longer is refused before decoding.
 MAX_B64 = (MAX_IMAGE_BYTES + 2) // 3 * 4
 
@@ -29,10 +29,31 @@ def _bad() -> HTTPException:
     return HTTPException(400, "bad_card")
 
 
+def _storable(text: str) -> bool:
+    """Whether Postgres will take the text: no NUL and no lone surrogate."""
+    if "\x00" in text:
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _args_storable(value) -> bool:
+    if isinstance(value, str):
+        return _storable(value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _storable(k) and _args_storable(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_args_storable(v) for v in value)
+    return True
+
+
 def image_size(data: bytes) -> tuple[str, int, int] | None:
     """(mime, width, height) of a PNG or JPEG read from its own header; None for anything else or a truncated header."""
     if data[:8] == b"\x89PNG\r\n\x1a\n":
-        if len(data) < 24 or data[12:16] != b"IHDR":
+        if len(data) < 24 or data[8:12] != b"\0\0\0\r" or data[12:16] != b"IHDR":
             return None
         w, h = struct.unpack(">II", data[16:24])
         return ("image/png", w, h) if w and h else None
@@ -72,7 +93,7 @@ def _text(value, limit: int, required: bool = False) -> str | None:
         if required:
             raise _bad()
         return None
-    if len(value) > limit or profanity.looks_adult(value):
+    if len(value) > limit or not _storable(value) or profanity.looks_adult(value):
         raise _bad()
     return profanity.mask(value)
 
@@ -84,7 +105,7 @@ def _image(value) -> tuple[str | None, str | None, bytes | None]:
     if not isinstance(value, str):
         raise _bad()
     if value.startswith("data:"):
-        m = DATA_IMAGE.match(value)
+        m = DATA_IMAGE.fullmatch(value) if len(value) <= MAX_B64 + 40 else None
         if not m or len(m.group(2)) > MAX_B64:
             raise _bad()
         try:
@@ -108,7 +129,8 @@ def clean_card(raw) -> dict:
     if not isinstance(plugin, dict) or set(plugin) - {"repo", "name"}:
         raise _bad()
     repo = plugin.get("repo")
-    if repo is not None and (not isinstance(repo, str) or len(repo) > REPO_MAX or not REPO.match(repo)):
+    if repo is not None and (not isinstance(repo, str) or len(repo) > REPO_MAX or not REPO.fullmatch(repo)
+                             or any(seg in (".", "..") for seg in repo.split("/"))):
         raise _bad()
     name = _text(plugin.get("name"), NAME_MAX, required=True)
     title = _text(raw.get("title"), TITLE_MAX, required=True)
@@ -121,10 +143,14 @@ def clean_card(raw) -> dict:
         if not isinstance(route, dict) or set(route) - {"name", "args"}:
             raise _bad()
         route_name, args = route.get("name"), route.get("args", {})
-        if not isinstance(route_name, str) or not ROUTE.match(route_name) or not isinstance(args, dict):
+        if not isinstance(route_name, str) or not ROUTE.fullmatch(route_name) or not isinstance(args, dict)                 or not _args_storable(args):
             raise _bad()
-        route_args = json.dumps(args, separators=(",", ":"), ensure_ascii=False)
-        if len(route_args.encode()) > MAX_ARGS_BYTES:
+        try:
+            route_args = json.dumps(args, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+            too_big = len(route_args.encode()) > MAX_ARGS_BYTES
+        except (ValueError, TypeError, RecursionError):
+            raise _bad()
+        if too_big:
             raise _bad()
     return {"plugin_repo": repo, "plugin_name": name, "title": title, "desc": desc, "image_url": url,
             "image_mime": mime, "image_bytes": data, "route_name": route_name, "route_args": route_args, "query": query}
