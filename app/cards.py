@@ -143,11 +143,13 @@ def clean_card(raw) -> dict:
         if not isinstance(route, dict) or set(route) - {"name", "args"}:
             raise _bad()
         route_name, args = route.get("name"), route.get("args", {})
-        if not isinstance(route_name, str) or not ROUTE.fullmatch(route_name) or not isinstance(args, dict)                 or not _args_storable(args):
+        if not isinstance(route_name, str) or not ROUTE.fullmatch(route_name) or not isinstance(args, dict):
             raise _bad()
-        try:
+        try:  # size first, so a deeply nested value is refused before anything recurses into it
             route_args = json.dumps(args, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-            too_big = len(route_args.encode()) > MAX_ARGS_BYTES
+            too_big = len(route_args.encode("utf-8", "surrogatepass")) > MAX_ARGS_BYTES
+            if not too_big and not _args_storable(args):
+                raise _bad()
         except (ValueError, TypeError, RecursionError):
             raise _bad()
         if too_big:

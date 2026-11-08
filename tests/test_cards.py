@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import struct
 import zlib
@@ -154,3 +155,82 @@ def test_card_json_full_round_trip():
                                card_route_args=c["route_args"], card_query=c["query"]))
     assert out["route"] == {"name": "item", "args": {"id": "42"}}
     assert out["description"] == "Una maga elfa" and out["image"] == GOOD["image"] and out["query"] == "Frieren"
+
+
+# ---- the API: posts carry a card ----------------------------------------------------------------------------------
+
+GOOD = {"plugin": {"repo": "kinotvapp/kino-plugin-share-test/opener", "name": "Prueba"}, "title": "Frieren",
+        "description": "Una maga elfa", "image": "https://image.tmdb.org/t/p/w200/frieren.jpg",
+        "route": {"name": "item", "args": {"id": "42"}}, "query": "Frieren"}
+
+
+def data_uri(mime, data):
+    return f"data:{mime};base64," + base64.b64encode(data).decode()
+
+
+def post(client, headers, text, **extra):
+    r = client.post("/posts", json={"text": text, **extra}, headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a_card_post_round_trips_with_its_thumbnail(client, login):
+    a = login(1)
+    img = png(92, 138)
+    out = post(client, a, "Mírala", card={**GOOD, "image": data_uri("image/png", img)})
+    card = out["card"]
+    assert card["plugin"] == {"repo": "kinotvapp/kino-plugin-share-test/opener", "name": "Prueba"}
+    assert (card["title"], card["description"], card["route"], card["query"]) == ("Frieren", "Una maga elfa", {"name": "item", "args": {"id": "42"}}, "Frieren")
+    assert card["image"] == "/media/" + hashlib.sha256(img).hexdigest()
+    got = client.get(card["image"])
+    assert got.status_code == 200 and got.headers["content-type"] == "image/png" and got.content == img
+    assert "link" not in out
+
+
+def test_an_https_image_stays_a_url_and_optional_fields_are_absent(client, login):
+    card = post(client, login(1), "", card={"plugin": {"repo": None, "name": "Local"}, "title": "Solo", "image": GOOD["image"]})["card"]
+    assert card == {"plugin": {"repo": None, "name": "Local"}, "title": "Solo", "image": GOOD["image"]}
+
+
+def test_a_card_wins_over_a_title_and_a_link(client, login):
+    out = post(client, login(1), "Mira https://letterboxd.com/film/dune/", card=GOOD,
+               title={"kind": "movie", "tmdbId": 693134, "title": "Dune"}, link={"url": "https://letterboxd.com/film/dune/", "title": "Dune"})
+    assert "card" in out and "link" not in out
+
+
+def test_a_bad_card_is_refused(client, login):
+    r = client.post("/posts", json={"text": "x", "card": {**GOOD, "title": ""}}, headers=login(1))
+    assert r.status_code == 400 and r.json()["error"] == "bad_card"
+
+
+def test_card_posts_show_in_the_feed_and_old_posts_have_none(client, login):
+    a = login(1)
+    post(client, a, "sin tarjeta")
+    post(client, a, "con tarjeta", card=GOOD)
+    items = [i for i in client.get("/feed", headers=a).json()["items"] if i["type"] == "post"]
+    assert [("card" in i) for i in items] == [True, False]
+
+
+def test_only_the_persons_text_strikes(client, login):
+    a = login(1)
+    assert "moderation" not in post(client, a, "Mírala", card={**GOOD, "description": "una mierda de serie"})
+    assert "moderation" in post(client, a, "qué mierda", card=GOOD)
+
+
+def test_a_muted_person_cannot_post_a_card(client, login):
+    a = login(1)
+    for _ in range(3):
+        post(client, a, "mierda")
+    r = client.post("/posts", json={"text": "", "card": GOOD}, headers=a)
+    assert r.status_code == 403 and r.json()["error"] == "muted"
+
+
+def test_deeply_nested_route_args_are_a_bad_card_not_a_crash(client, login):
+    args = {}
+    for _ in range(900):
+        args = {"a": args}
+    with pytest.raises(HTTPException) as e:
+        cards.clean_card({**GOOD, "route": {"name": "item", "args": args}})
+    assert e.value.detail == "bad_card"
+    r = client.post("/posts", json={"text": "x", "card": {**GOOD, "route": {"name": "item", "args": args}}}, headers=login(1))
+    assert r.status_code == 400 and r.json()["error"] == "bad_card"

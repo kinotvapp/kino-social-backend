@@ -177,6 +177,15 @@ CREATE TABLE IF NOT EXISTS creator_plugins (
   PRIMARY KEY (kino_user, repo)
 );
 CREATE INDEX IF NOT EXISTS creator_plugins_user ON creator_plugins(kino_user) WHERE NOT hidden;
+-- Share cards: a plugin's proposed card on a post (cards.py). card_image is an https URL or /media/<sha256>; card_title NULL = no card.
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS card_plugin_repo TEXT;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS card_plugin_name TEXT;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS card_title TEXT;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS card_desc TEXT;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS card_image TEXT;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS card_route TEXT;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS card_route_args TEXT;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS card_query TEXT;
 """
 
 TABLES = ("strikes", "like_notified", "notifications", "likes", "comments", "activity", "follows", "posts",

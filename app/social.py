@@ -7,7 +7,7 @@ import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from . import db, moderation, notify, profanity
+from . import cards, db, moderation, notify, profanity
 from .main import current_user, user_json
 
 router = APIRouter()
@@ -93,6 +93,9 @@ def _post_json(row) -> dict:
             if row["preview_episode"] is not None:
                 link["episode"] = row["preview_episode"]
         item["link"] = link
+    card = cards.card_json(row)
+    if card:
+        item["card"] = card
     if row["community_id"]:
         item["community"] = {"id": row["community_id"], "name": row["community_name"], "slug": row["community_slug"]}
     return item
@@ -188,8 +191,10 @@ def create_post(body: dict, request: Request, user=Depends(current_user)):
 
     # The text may be empty only when the post carries a title the server accepted (the composer's attachment).
     raw = _raw_text(body, "text", POST_MAX, allow_empty=True, lines=True)
-    link = preview.link_for(profanity.mask(raw), body.get("link"), body.get("title"))
-    if not raw and not link.get("tmdb"):
+    # A valid card wins over a title and a link: the server reads no link from the text then. Only the text can strike.
+    card = cards.clean_card(body["card"]) if "card" in body else None
+    link = {} if card else preview.link_for(profanity.mask(raw), body.get("link"), body.get("title"))
+    if not raw and not card and not link.get("tmdb"):
         raise HTTPException(400, "bad_text")
     moderation.check(user)
     text = profanity.mask(raw)
@@ -200,13 +205,20 @@ def create_post(body: dict, request: Request, user=Depends(current_user)):
 
     community = communities.postable(conn, body.get("communityId"), user["id"])
     tmdb = link.get("tmdb") or {}
+    card = card or {}
+    card_image = card.get("image_url")
+    if card.get("image_bytes"):
+        card_image = "/media/" + cards.store_image(conn, card["image_mime"], card["image_bytes"])
     season, episode = _season_episode(body.get("title") or {}, tmdb.get("kind"))
     new_id = conn.execute(
         "INSERT INTO posts (user_id, text, link_url, preview_title, preview_desc, preview_site, preview_media, preview_kind,"
-        " preview_tmdb, preview_season, preview_episode, community_id, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        " preview_tmdb, preview_season, preview_episode, community_id, created_at, card_plugin_repo, card_plugin_name,"
+        " card_title, card_desc, card_image, card_route, card_route_args, card_query)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         (user["id"], text, link.get("url"), link.get("title"), link.get("desc"), link.get("site"), link.get("image"),
-         tmdb.get("kind"), tmdb.get("id"), season, episode, community, db.now_ms()),
+         tmdb.get("kind"), tmdb.get("id"), season, episode, community, db.now_ms(),
+         card.get("plugin_repo"), card.get("plugin_name"), card.get("title"), card.get("desc"), card_image,
+         card.get("route_name"), card.get("route_args"), card.get("query")),
     ).fetchone()["id"]
     if community is None:
         told = notify.new_post(conn, user["id"], new_id)
