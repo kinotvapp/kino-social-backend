@@ -22,10 +22,12 @@ CREATE INDEX IF NOT EXISTS coin_ledger_context ON coin_ledger (context_id) WHERE
 CREATE INDEX IF NOT EXISTS coin_ledger_buy ON coin_ledger (account, context_id) WHERE kind = 'buy_out';
 CREATE TABLE IF NOT EXISTS coin_notices (account TEXT NOT NULL, notice_id TEXT NOT NULL, seen_at BIGINT NOT NULL, PRIMARY KEY (account, notice_id));
 -- Who already got the welcome gift. It outlives an account erase (only the HMAC account id, kept so an erase plus a new sign-in
--- cannot collect the gift again); filled once from the gifts given before this table existed.
+-- cannot collect the gift again); filled once from the gifts given before this table existed. Once it has rows the fill is
+-- skipped (a one-time check, no scan): on the live ledger the scan takes ~18 s, too long for every start.
 CREATE TABLE IF NOT EXISTS coin_welcome_given (account TEXT PRIMARY KEY, created_at BIGINT NOT NULL);
 INSERT INTO coin_welcome_given (account, created_at)
-    SELECT account, MIN(created_at) FROM coin_ledger WHERE kind = 'gift' AND context_id = 'welcome-100' GROUP BY account
+    SELECT account, MIN(created_at) FROM coin_ledger WHERE kind = 'gift' AND context_id = 'welcome-100'
+        AND NOT EXISTS (SELECT 1 FROM coin_welcome_given) GROUP BY account
     ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS coin_blocks (block_id TEXT PRIMARY KEY, account TEXT NOT NULL, created_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS coin_daily (

@@ -11,6 +11,8 @@ LOGIN_PER_HOUR = 30
 GIVE_PER_MINUTE = 60
 BUY_PER_MINUTE = 30
 MAX_BLOCK_SECONDS = 600
+SWEEP_EVERY_SECONDS = 60
+SWEEP_BATCH = 5000
 
 
 class _Limiter:
@@ -60,6 +62,20 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
     app.state.secret = secret
     limiter = _Limiter()
 
+    swept = {"at": float("-inf")}
+
+    def _sweep_expired(now: int) -> None:
+        """Expired challenges and sessions, at most once a minute per process and outside any sign-in's transaction. Each sign-in
+        used to delete every expired row itself, inside its transaction: two at once deleted the same rows in different orders and
+        deadlocked, holding pool connections. SKIP LOCKED leaves rows another sweep holds to the next one. An expired row left a
+        while is harmless: both lookups check expires_at."""
+        if time.monotonic() - swept["at"] < SWEEP_EVERY_SECONDS:
+            return
+        swept["at"] = time.monotonic()
+        for table, key in (("coin_challenges", "challenge"), ("coin_sessions", "key")):
+            app.state.db.execute(f"DELETE FROM {table} WHERE {key} IN (SELECT {key} FROM {table} WHERE expires_at <= ?"
+                                 f" LIMIT {SWEEP_BATCH} FOR UPDATE SKIP LOCKED)", (now,))
+
     @app.get("/health")
     def health():
         return {"ok": True}
@@ -73,7 +89,7 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
     def challenge(request: Request):
         _login_gate(request)
         now = coins_db.now_ms()
-        app.state.db.execute("DELETE FROM coin_challenges WHERE expires_at <= ?", (now,))
+        _sweep_expired(now)
         value = auth.new_challenge()
         app.state.db.execute("INSERT INTO coin_challenges (challenge, expires_at) VALUES (?, ?)", (value, now + auth.CHALLENGE_MS))
         return {"challenge": value, "expiresAt": now + auth.CHALLENGE_MS}
@@ -97,6 +113,7 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
         iat = auth.token_iat(body["token"])
         account = auth.account_id(app.state.secret, tg)
         with conn.transaction() as tx:
+            ledger.lock_account(tx, account)  # two sign-ins of one account at once take turns instead of racing on coin_devices
             bound = tx.execute("SELECT device_key, bound_iat FROM coin_devices WHERE account = ? AND device_hash = ?",
                                (account, device_hash)).fetchone()
             if bound is None:
@@ -114,7 +131,6 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
             elif iat > bound["bound_iat"]:
                 tx.execute("UPDATE coin_devices SET bound_iat = ? WHERE account = ? AND device_hash = ?", (iat, account, device_hash))
             key = auth.new_session_key()
-            tx.execute("DELETE FROM coin_sessions WHERE expires_at <= ?", (now,))
             tx.execute("INSERT INTO coin_sessions (key, account, device_hash, expires_at) VALUES (?, ?, ?, ?)",
                        (key, account, device_hash, now + auth.SESSION_MS))
         # The welcome gift: every new account, and every old one the next time it signs in, once.

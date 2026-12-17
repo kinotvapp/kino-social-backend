@@ -207,3 +207,51 @@ def test_delete_erases_purchases_and_anonymizes_the_other_side(client, login):
     assert client.get("/purchases", headers=ben["headers"]).json() == {"items": ["theme:ana-plugin:mar"]}  # Ben keeps what he bought
     again = login(1)
     assert client.get("/purchases", headers=again["headers"]).json() == {"items": []}
+
+
+def test_expired_sessions_and_challenges_are_swept_outside_sign_in(client, login):
+    db = client.app.state.db
+    ana = login(1)
+    db.execute("INSERT INTO coin_sessions (key, account, device_hash, expires_at) VALUES ('old', ?, 'x', 1)", (ana["account"],))
+    db.execute("INSERT INTO coin_challenges (challenge, expires_at) VALUES ('old-ch', 1)")
+    login(2)  # the sweep ran at the first challenge and waits a minute: these stay for now, and nothing breaks
+    assert db.execute("SELECT COUNT(*) FROM coin_sessions WHERE key = 'old'").fetchone()[0] == 1
+    assert client.get("/balance", headers={"Authorization": "Bearer old"}).status_code == 401  # expired is refused anyway
+    from coins import main as coins_main
+    coins_main.SWEEP_EVERY_SECONDS = 0
+    try:
+        login(3)
+    finally:
+        coins_main.SWEEP_EVERY_SECONDS = 60
+    assert db.execute("SELECT COUNT(*) FROM coin_sessions WHERE key = 'old'").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM coin_challenges WHERE challenge = 'old-ch'").fetchone()[0] == 0
+    assert client.get("/balance", headers=ana["headers"]).status_code == 200  # live sessions untouched
+
+
+def test_many_sign_ins_at_once_all_work(client, make_token):
+    """Sign-ins at the same time, some of the same account, with expired rows around: none deadlocks or fails."""
+    import threading
+    from coins import main as coins_main
+    db = client.app.state.db
+    for i in range(200):
+        db.execute("INSERT INTO coin_sessions (key, account, device_hash, expires_at) VALUES (?, 'gone', 'x', 1)", (f"old-{i}",))
+    coins_main.SWEEP_EVERY_SECONDS = 0
+    devices = {tg: Device() for tg in range(1, 7)}
+    results = []
+
+    def sign_in(tg):
+        dev = devices[tg]
+        ch = client.post("/session/challenge", headers={"cf-connecting-ip": f"10.0.0.{tg}"}).json()["challenge"]
+        r = client.post("/session", headers={"cf-connecting-ip": f"10.0.0.{tg}"},
+                        json={"token": make_token(tg, f"dev-{tg}"), "challenge": ch, "deviceKey": dev.public, "signature": dev.sign(ch)})
+        results.append(r.status_code)
+
+    try:
+        threads = [threading.Thread(target=sign_in, args=(1 + i % 6,)) for i in range(24)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+    finally:
+        coins_main.SWEEP_EVERY_SECONDS = 60
+    assert results == [200] * 24
+    assert db.execute("SELECT COUNT(*) FROM coin_devices").fetchone()[0] == 6
+    assert db.execute("SELECT COALESCE(SUM(amount), 0) FROM coin_ledger").fetchone()[0] == 6 * W  # one welcome gift each

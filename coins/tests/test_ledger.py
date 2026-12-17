@@ -160,3 +160,18 @@ def test_the_schema_backfills_the_welcome_marker_from_gifts_given_before_it(clea
     ledger.erase_account(clean, A)
     assert ledger.grant_welcome(clean, A, 9) is False
     assert ledger.grant_welcome(clean, B, 9) is True
+
+
+def test_the_welcome_backfill_is_skipped_once_the_marker_has_rows(clean):
+    from coins import db as coins_db
+    clean.execute("INSERT INTO coin_welcome_given (account, created_at) VALUES (?, 1)", (B,))
+    clean.execute("INSERT INTO coin_ledger (account, amount, kind, context_id, created_at) VALUES (?, ?, 'gift', ?, 7)",
+                  (A, ledger.WELCOME_AMOUNT, ledger.WELCOME_ID))
+    with clean.pool.connection() as conn:
+        conn.execute(coins_db.SCHEMA)
+        plan = "\n".join(r[0] for r in conn.execute(
+            "EXPLAIN SELECT account, MIN(created_at) FROM coin_ledger WHERE kind = 'gift' AND context_id = 'welcome-100'"
+            " AND NOT EXISTS (SELECT 1 FROM coin_welcome_given) GROUP BY account").fetchall())
+    assert clean.execute("SELECT account FROM coin_welcome_given").fetchall() == [{"account": B}]
+    assert "One-Time Filter" in plan  # decided once, before any ledger row is read
+    assert ledger.grant_welcome(clean, A, 9) is False  # the ledger row still counts

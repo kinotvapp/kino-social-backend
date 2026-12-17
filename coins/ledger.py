@@ -39,6 +39,9 @@ def _lock(tx, account: str) -> None:
     tx.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (account,))
 
 
+lock_account = _lock  # for the API's sign-in transaction: the same per-account lock the ledger takes
+
+
 def credit_watch(db, account: str, block_id: str, seconds: int, now_ms: int) -> tuple[int, int]:
     """Credits the whole 10-minute units a reported block completes. Returns (coins credited, coins earned today).
     A block id already used credits nothing; what is left of a unit carries within the day and is dropped at midnight UTC."""
