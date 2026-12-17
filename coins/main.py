@@ -1,4 +1,5 @@
-"""Kino coins HTTP API. Sessions work like Kino Social's; the rest is /balance, /watch and /give (see ledger.py for the rules)."""
+"""Kino coins HTTP API. Sessions work like Kino Social's; the rest is /balance, /watch, /give, /purchase, /gift and
+/account/delete (see ledger.py for the rules)."""
 import os
 import time
 
@@ -173,6 +174,13 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
             raise HTTPException(400, "bad_gift")
         ledger.mark_gift_seen(app.state.db, account, notice, coins_db.now_ms())
         return {"ok": True}
+
+    @app.post("/account/delete")
+    def delete_account(account=Depends(current_account)):
+        """The app's "Borrar mi cuenta": erases the session's account (see ledger.erase_account). Only a live session can ask;
+        once erased the session is gone too, so a repeated call gets 401, and the app signs in again and erases the fresh,
+        empty account, which answers 200."""
+        return {"deleted": ledger.erase_account(app.state.db, account)}
 
     @app.get("/posts/{post_id}/total")
     def total(post_id: str, account=Depends(current_account)):

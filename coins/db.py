@@ -21,6 +21,12 @@ CREATE INDEX IF NOT EXISTS coin_ledger_account ON coin_ledger (account);
 CREATE INDEX IF NOT EXISTS coin_ledger_context ON coin_ledger (context_id) WHERE kind = 'gift_in';
 CREATE INDEX IF NOT EXISTS coin_ledger_buy ON coin_ledger (account, context_id) WHERE kind = 'buy_out';
 CREATE TABLE IF NOT EXISTS coin_notices (account TEXT NOT NULL, notice_id TEXT NOT NULL, seen_at BIGINT NOT NULL, PRIMARY KEY (account, notice_id));
+-- Who already got the welcome gift. It outlives an account erase (only the HMAC account id, kept so an erase plus a new sign-in
+-- cannot collect the gift again); filled once from the gifts given before this table existed.
+CREATE TABLE IF NOT EXISTS coin_welcome_given (account TEXT PRIMARY KEY, created_at BIGINT NOT NULL);
+INSERT INTO coin_welcome_given (account, created_at)
+    SELECT account, MIN(created_at) FROM coin_ledger WHERE kind = 'gift' AND context_id = 'welcome-100' GROUP BY account
+    ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS coin_blocks (block_id TEXT PRIMARY KEY, account TEXT NOT NULL, created_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS coin_daily (
     account TEXT NOT NULL,
@@ -46,7 +52,8 @@ CREATE TABLE IF NOT EXISTS coin_sessions (
 );
 """
 
-TABLES = ["coin_ledger", "coin_blocks", "coin_daily", "coin_challenges", "coin_devices", "coin_sessions", "coin_notices"]
+TABLES = ["coin_ledger", "coin_blocks", "coin_daily", "coin_challenges", "coin_devices", "coin_sessions", "coin_notices",
+          "coin_welcome_given"]
 
 
 def now_ms() -> int:

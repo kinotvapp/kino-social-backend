@@ -117,10 +117,15 @@ def purchased(db, account: str) -> list[str]:
 
 
 def grant_welcome(db, account: str, now_ms: int) -> bool:
-    """The welcome gift, once per account. True when this call gave it."""
+    """The welcome gift, once per account, ever: coin_welcome_given outlives an account erase, so erasing and signing in again
+    gives nothing. The ledger row still counts too. True when this call gave it."""
     with db.transaction() as tx:
         _lock(tx, account)
-        if tx.execute("SELECT 1 FROM coin_ledger WHERE account = ? AND kind = 'gift' AND context_id = ?", (account, WELCOME_ID)).fetchone():
+        given = (tx.execute("SELECT 1 FROM coin_welcome_given WHERE account = ?", (account,)).fetchone()
+                 or tx.execute("SELECT 1 FROM coin_ledger WHERE account = ? AND kind = 'gift' AND context_id = ?",
+                               (account, WELCOME_ID)).fetchone())
+        tx.execute("INSERT INTO coin_welcome_given (account, created_at) VALUES (?, ?) ON CONFLICT DO NOTHING", (account, now_ms))
+        if given:
             return False
         tx.execute("INSERT INTO coin_ledger (account, amount, kind, context_id, created_at) VALUES (?, ?, 'gift', ?, ?)",
                    (account, WELCOME_AMOUNT, WELCOME_ID, now_ms))
@@ -139,3 +144,22 @@ def pending_gift(db, account: str) -> dict | None:
 def mark_gift_seen(db, account: str, notice_id: str, now_ms: int) -> None:
     """Records that the person saw the announcement of [notice_id] (once: a repeat changes nothing)."""
     db.execute("INSERT INTO coin_notices (account, notice_id, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", (account, notice_id, now_ms))
+
+
+# What an account owns, erased with it. The ledger is handled apart: its rows go, and other accounts' rows that name it lose the
+# name. coin_welcome_given is NOT here on purpose: it outlives the erase (see grant_welcome).
+ACCOUNT_TABLES = ("coin_blocks", "coin_daily", "coin_devices", "coin_sessions", "coin_notices")
+
+
+def erase_account(db, account: str) -> bool:
+    """Erases [account]: its balance and every ledger row of its own (watch credits, gifts and purchases, given or received),
+    its watch reports, devices, sessions and seen notices. Rows of OTHER accounts stay, so nobody else's balance moves: a gift
+    or a purchase this person paid stays with the receiver or author, and one paid to them stays spent by the payer, all with the
+    counterpart set to NULL. Returns whether there was anything to erase; an account that is already gone is not an error."""
+    with db.transaction() as tx:
+        _lock(tx, account)
+        erased = tx.execute("DELETE FROM coin_ledger WHERE account = ?", (account,)).rowcount
+        tx.execute("UPDATE coin_ledger SET counterpart = NULL WHERE counterpart = ?", (account,))
+        for table in ACCOUNT_TABLES:
+            erased += tx.execute(f"DELETE FROM {table} WHERE account = ?", (account,)).rowcount
+    return erased > 0

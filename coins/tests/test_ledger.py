@@ -124,3 +124,39 @@ def test_the_welcome_gift_is_once(clean):
     assert ledger.grant_welcome(clean, A, 5 * DAY) is True
     assert ledger.grant_welcome(clean, A, 6 * DAY) is False
     assert ledger.balance(clean, A) == ledger.WELCOME_AMOUNT
+
+
+def test_erase_account_is_idempotent_and_leaves_others_alone(clean):
+    give_balance(clean, A, 3)
+    ledger.give(clean, A, B, "post", 2)
+    clean.execute("INSERT INTO coin_devices (account, device_hash, device_key, created_at) VALUES (?, 'd', 'k', 1)", (B,))
+    assert ledger.erase_account(clean, A) is True
+    assert ledger.balance(clean, A) == 0
+    assert ledger.balance(clean, B) == 1
+    assert ledger.erase_account(clean, A) is False
+    assert ledger.erase_account(clean, "c" * 64) is False
+    assert clean.execute("SELECT COUNT(*) FROM coin_devices WHERE account = ?", (B,)).fetchone()[0] == 1
+
+
+def test_the_welcome_gift_is_not_given_again_after_an_erase(clean):
+    assert ledger.grant_welcome(clean, A, 5 * DAY) is True
+    ledger.erase_account(clean, A)
+    assert ledger.grant_welcome(clean, A, 6 * DAY) is False
+    assert ledger.balance(clean, A) == 0
+
+
+def test_the_schema_backfills_the_welcome_marker_from_gifts_given_before_it(clean):
+    """Accounts that got the gift before coin_welcome_given existed: the schema run at start-up records them, so they cannot
+    erase and collect it again either."""
+    from coins import db as coins_db
+    clean.execute("INSERT INTO coin_ledger (account, amount, kind, context_id, created_at) VALUES (?, ?, 'gift', ?, 7)",
+                  (A, ledger.WELCOME_AMOUNT, ledger.WELCOME_ID))
+    clean.execute("INSERT INTO coin_ledger (account, amount, kind, context_id, created_at) VALUES (?, 5, 'gift', 'other', 8)", (B,))
+    assert clean.execute("SELECT COUNT(*) FROM coin_welcome_given").fetchone()[0] == 0
+    for _ in range(2):  # every start-up runs it; the second run changes nothing
+        with clean.pool.connection() as conn:
+            conn.execute(coins_db.SCHEMA)
+    assert clean.execute("SELECT account, created_at FROM coin_welcome_given").fetchall() == [{"account": A, "created_at": 7}]
+    ledger.erase_account(clean, A)
+    assert ledger.grant_welcome(clean, A, 9) is False
+    assert ledger.grant_welcome(clean, B, 9) is True
