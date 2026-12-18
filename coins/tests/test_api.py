@@ -255,3 +255,78 @@ def test_many_sign_ins_at_once_all_work(client, make_token):
     assert results == [200] * 24
     assert db.execute("SELECT COUNT(*) FROM coin_devices").fetchone()[0] == 6
     assert db.execute("SELECT COALESCE(SUM(amount), 0) FROM coin_ledger").fetchone()[0] == 6 * W  # one welcome gift each
+
+
+def proof_body(client, make_token, dev, tg, device_hash, iat=1):
+    """What the app sends to erase without a session: the same proof /session takes."""
+    ch = client.post("/session/challenge").json()["challenge"]
+    return {"token": make_token(tg, device_hash, iat), "challenge": ch, "deviceKey": dev.public, "signature": dev.sign(ch),
+            "author": "", "codeHash": ""}
+
+
+def sign_in_on(client, make_token, tg, device_hash, dev=None):
+    dev = dev or Device()
+    r = client.post("/session", json=proof_body(client, make_token, dev, tg, device_hash))
+    return r
+
+
+def test_delete_by_proof_erases_a_full_account_from_a_new_device(client, make_token):
+    from coins import auth
+    for i in range(auth.MAX_DEVICES):
+        assert sign_in_on(client, make_token, 1, f"dev-{i}").status_code == 200
+    new_dev = Device()
+    assert sign_in_on(client, make_token, 1, "dev-new", new_dev).status_code == 403  # what the app hit on the emulator
+    account = auth.account_id(b"test-secret", 1)
+    assert ledger.balance(client.app.state.db, account) == W
+    r = client.post("/account/delete", json=proof_body(client, make_token, new_dev, 1, "dev-new"))
+    assert r.status_code == 200 and r.json() == {"deleted": True}
+    for table in ("coin_ledger", "coin_devices", "coin_sessions", "coin_notices"):
+        assert count(client, table, account) == 0, table
+    assert count(client, "coin_welcome_given", account) == 1
+    # Not bound by the erase, and a repeat is fine.
+    r = client.post("/account/delete", json=proof_body(client, make_token, new_dev, 1, "dev-new"))
+    assert r.status_code == 200 and r.json() == {"deleted": False}
+
+
+def test_delete_by_proof_of_an_account_that_never_existed(client, make_token):
+    r = client.post("/account/delete", json=proof_body(client, make_token, Device(), 99, "dev-99"))
+    assert r.status_code == 200 and r.json() == {"deleted": False}
+    assert client.app.state.db.execute("SELECT COUNT(*) FROM coin_devices").fetchone()[0] == 0
+
+
+def test_delete_by_proof_refuses_a_bad_signature_a_bad_token_and_a_spent_challenge(client, login, make_token):
+    ana = login(1)
+    dev = Device()
+    body = proof_body(client, make_token, dev, 1, "dev-x")
+    r = client.post("/account/delete", json={**body, "signature": Device().sign(body["challenge"])})
+    assert r.status_code == 401 and r.json()["detail"] == "bad_proof"
+    body = proof_body(client, make_token, dev, 1, "dev-x")
+    r = client.post("/account/delete", json={**body, "token": "nope"})
+    assert r.status_code == 401 and r.json()["detail"] == "bad_token"
+    body = proof_body(client, make_token, dev, 1, "dev-x")
+    assert client.post("/session", json=body).status_code == 200  # the challenge is spent here
+    r = client.post("/account/delete", json=body)  # the same proof replayed
+    assert r.status_code == 401 and r.json()["detail"] == "bad_proof"
+    assert ledger.balance(client.app.state.db, ana["account"]) == W  # nothing erased
+
+
+def test_delete_by_proof_refuses_a_copied_token_with_another_key(client, login, make_token):
+    """The token for a device already bound to an install's key, sent with some other key: refused, as /session refuses it."""
+    ana = login(1)  # binds dev-1 to its key
+    r = client.post("/account/delete", json=proof_body(client, make_token, Device(), 1, "dev-1"))
+    assert r.status_code == 401 and r.json()["detail"] == "device_key_mismatch"
+    assert client.get("/balance", headers=ana["headers"]).json()["balance"] == W
+    # A token the bot signed after the binding (a reinstall) may erase, as it may sign in.
+    r = client.post("/account/delete", json=proof_body(client, make_token, Device(), 1, "dev-1", iat=2))
+    assert r.status_code == 200 and r.json() == {"deleted": True}
+
+
+def test_delete_with_a_bearer_wins_over_a_proof(client, login, make_token):
+    ana, ben = login(1), login(2)
+    body = proof_body(client, make_token, Device(), 2, "dev-other")
+    r = client.post("/account/delete", json=body, headers=ana["headers"])
+    assert r.status_code == 200 and r.json() == {"deleted": True}
+    assert count(client, "coin_ledger", ana["account"]) == 0
+    assert client.get("/balance", headers=ben["headers"]).json()["balance"] == W  # the proof's account is untouched
+    r = client.post("/account/delete", json=body, headers={"Authorization": "Bearer nope"})
+    assert r.status_code == 401 and r.json()["detail"] == "no_session"

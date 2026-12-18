@@ -94,13 +94,11 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
         app.state.db.execute("INSERT INTO coin_challenges (challenge, expires_at) VALUES (?, ?)", (value, now + auth.CHALLENGE_MS))
         return {"challenge": value, "expiresAt": now + auth.CHALLENGE_MS}
 
-    @app.post("/session")
-    def session(body: dict, request: Request):
-        _login_gate(request)
-        conn = app.state.db
-        now = coins_db.now_ms()
+    def _proof(body: dict, now: int) -> tuple[int, str, str, int]:
+        """The sign-in proof: a fresh challenge (spent here, once), the bot's gate token and the install's signature over the
+        challenge. Returns (telegram id, device hash, device key, token iat); 401 bad_token / bad_proof otherwise."""
         challenge_value = body.get("challenge")
-        spent = isinstance(challenge_value, str) and conn.execute(
+        spent = isinstance(challenge_value, str) and app.state.db.execute(
             "DELETE FROM coin_challenges WHERE challenge = ? AND expires_at > ?", (challenge_value, now)).rowcount == 1
         who = auth.verify_gate_token(body.get("token"), app.state.public_key_b64)
         if who is None:
@@ -109,8 +107,14 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
                                                          body.get("author", ""), body.get("codeHash", "")):
             raise HTTPException(401, "bad_proof")
         tg, device_hash = who
-        device_key = body["deviceKey"]
-        iat = auth.token_iat(body["token"])
+        return tg, device_hash, body["deviceKey"], auth.token_iat(body["token"])
+
+    @app.post("/session")
+    def session(body: dict, request: Request):
+        _login_gate(request)
+        conn = app.state.db
+        now = coins_db.now_ms()
+        tg, device_hash, device_key, iat = _proof(body, now)
         account = auth.account_id(app.state.secret, tg)
         with conn.transaction() as tx:
             ledger.lock_account(tx, account)  # two sign-ins of one account at once take turns instead of racing on coin_devices
@@ -192,11 +196,27 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
         return {"ok": True}
 
     @app.post("/account/delete")
-    def delete_account(account=Depends(current_account)):
-        """The app's "Borrar mi cuenta": erases the session's account (see ledger.erase_account). Only a live session can ask;
-        once erased the session is gone too, so a repeated call gets 401, and the app signs in again and erases the fresh,
-        empty account, which answers 200."""
-        return {"deleted": ledger.erase_account(app.state.db, account)}
+    def delete_account(request: Request, body: dict | None = None):
+        """The app's "Borrar mi cuenta": erases the account (see ledger.erase_account). Two ways to say whose:
+        - a session bearer, as on /balance (it wins when both are sent);
+        - no bearer, and the sign-in proof /session takes in the body ({token, challenge, deviceKey, signature, author,
+          codeHash}). It never binds the device and the device cap does not apply, so a person whose account is full can
+          still erase it from a new install. A device already bound to another key is refused as /session refuses it.
+        200 {"deleted": bool}: false when there was nothing to erase, so a repeat is fine."""
+        if request.headers.get("authorization", "").lower().startswith("bearer "):
+            return {"deleted": ledger.erase_account(app.state.db, current_account(request))}
+        _login_gate(request)
+        now = coins_db.now_ms()
+        tg, device_hash, device_key, iat = _proof(body or {}, now)
+        account = auth.account_id(app.state.secret, tg)
+        with app.state.db.transaction() as tx:
+            ledger.lock_account(tx, account)
+            bound = tx.execute("SELECT device_key, bound_iat FROM coin_devices WHERE account = ? AND device_hash = ?",
+                               (account, device_hash)).fetchone()
+            # A copied token with some other key must not erase what the install that holds the bound key owns.
+            if bound is not None and bound["device_key"] != device_key and iat <= bound["bound_iat"]:
+                raise HTTPException(401, "device_key_mismatch")
+            return {"deleted": ledger.erase_locked(tx, account)}
 
     @app.get("/posts/{post_id}/total")
     def total(post_id: str, account=Depends(current_account)):

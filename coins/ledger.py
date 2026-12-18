@@ -161,8 +161,13 @@ def erase_account(db, account: str) -> bool:
     counterpart set to NULL. Returns whether there was anything to erase; an account that is already gone is not an error."""
     with db.transaction() as tx:
         _lock(tx, account)
-        erased = tx.execute("DELETE FROM coin_ledger WHERE account = ?", (account,)).rowcount
-        tx.execute("UPDATE coin_ledger SET counterpart = NULL WHERE counterpart = ?", (account,))
-        for table in ACCOUNT_TABLES:
-            erased += tx.execute(f"DELETE FROM {table} WHERE account = ?", (account,)).rowcount
+        return erase_locked(tx, account)
+
+
+def erase_locked(tx, account: str) -> bool:
+    """erase_account's work, inside a transaction that already holds the account's lock."""
+    erased = tx.execute("DELETE FROM coin_ledger WHERE account = ?", (account,)).rowcount
+    tx.execute("UPDATE coin_ledger SET counterpart = NULL WHERE counterpart = ?", (account,))
+    for table in ACCOUNT_TABLES:
+        erased += tx.execute(f"DELETE FROM {table} WHERE account = ?", (account,)).rowcount
     return erased > 0
