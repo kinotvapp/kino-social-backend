@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS coin_ledger (
 CREATE INDEX IF NOT EXISTS coin_ledger_account ON coin_ledger (account);
 CREATE INDEX IF NOT EXISTS coin_ledger_context ON coin_ledger (context_id) WHERE kind = 'gift_in';
 CREATE INDEX IF NOT EXISTS coin_ledger_buy ON coin_ledger (account, context_id) WHERE kind = 'buy_out';
+-- An account erase looks rows up by counterpart, and in coin_blocks and coin_sessions by account: without these it scanned the
+-- whole table (1.6M ledger rows: longer than the app waits). Built once at the first start that has them.
+CREATE INDEX IF NOT EXISTS coin_ledger_counterpart ON coin_ledger (counterpart) WHERE counterpart IS NOT NULL;
 CREATE TABLE IF NOT EXISTS coin_notices (account TEXT NOT NULL, notice_id TEXT NOT NULL, seen_at BIGINT NOT NULL, PRIMARY KEY (account, notice_id));
 -- Who already got the welcome gift. It outlives an account erase (only the HMAC account id, kept so an erase plus a new sign-in
 -- cannot collect the gift again); filled once from the gifts given before this table existed. Once it has rows the fill is
@@ -30,6 +33,7 @@ INSERT INTO coin_welcome_given (account, created_at)
         AND NOT EXISTS (SELECT 1 FROM coin_welcome_given) GROUP BY account
     ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS coin_blocks (block_id TEXT PRIMARY KEY, account TEXT NOT NULL, created_at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS coin_blocks_account ON coin_blocks (account);
 CREATE TABLE IF NOT EXISTS coin_daily (
     account TEXT NOT NULL,
     day BIGINT NOT NULL,
@@ -52,6 +56,7 @@ CREATE TABLE IF NOT EXISTS coin_sessions (
     device_hash TEXT NOT NULL,
     expires_at BIGINT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS coin_sessions_account ON coin_sessions (account);
 """
 
 TABLES = ["coin_ledger", "coin_blocks", "coin_daily", "coin_challenges", "coin_devices", "coin_sessions", "coin_notices",

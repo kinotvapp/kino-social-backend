@@ -175,3 +175,15 @@ def test_the_welcome_backfill_is_skipped_once_the_marker_has_rows(clean):
     assert clean.execute("SELECT account FROM coin_welcome_given").fetchall() == [{"account": B}]
     assert "One-Time Filter" in plan  # decided once, before any ledger row is read
     assert ledger.grant_welcome(clean, A, 9) is False  # the ledger row still counts
+
+
+def test_every_lookup_of_an_account_erase_can_use_an_index(clean):
+    """On the live ledger (1.6M rows) a scan made the erase slower than the app waits: each statement must have an index."""
+    statements = [("UPDATE coin_ledger SET counterpart = NULL WHERE counterpart = %s", (A,)),
+                  ("DELETE FROM coin_ledger WHERE account = %s", (A,))]
+    statements += [(f"DELETE FROM {table} WHERE account = %s", (A,)) for table in ledger.ACCOUNT_TABLES]
+    with clean.pool.connection() as conn, conn.transaction():
+        conn.execute("SET LOCAL enable_seqscan = off")
+        for sql, params in statements:
+            plan = "\n".join(r[0] for r in conn.execute("EXPLAIN " + sql, params).fetchall())
+            assert "Seq Scan" not in plan, (sql, plan)
