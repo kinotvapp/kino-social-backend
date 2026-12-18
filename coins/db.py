@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS coin_notices (account TEXT NOT NULL, notice_id TEXT N
 -- cannot collect the gift again); filled once from the gifts given before this table existed. Once it has rows the fill is
 -- skipped (a one-time check, no scan): on the live ledger the scan takes ~18 s, too long for every start.
 CREATE TABLE IF NOT EXISTS coin_welcome_given (account TEXT PRIMARY KEY, created_at BIGINT NOT NULL);
+-- When an account was erased, in epoch SECONDS (the unit of a gate token's iat): a token signed before it no longer opens a
+-- session, so the person's other devices cannot bring the account back by themselves. Only the HMAC account id.
+CREATE TABLE IF NOT EXISTS coin_erased (account TEXT PRIMARY KEY, erased_at_s BIGINT NOT NULL);
 INSERT INTO coin_welcome_given (account, created_at)
     SELECT account, MIN(created_at) FROM coin_ledger WHERE kind = 'gift' AND context_id = 'welcome-100'
         AND NOT EXISTS (SELECT 1 FROM coin_welcome_given) GROUP BY account
@@ -60,7 +63,7 @@ CREATE INDEX IF NOT EXISTS coin_sessions_account ON coin_sessions (account);
 """
 
 TABLES = ["coin_ledger", "coin_blocks", "coin_daily", "coin_challenges", "coin_devices", "coin_sessions", "coin_notices",
-          "coin_welcome_given"]
+          "coin_welcome_given", "coin_erased"]
 
 
 def now_ms() -> int:

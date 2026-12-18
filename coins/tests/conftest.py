@@ -84,11 +84,11 @@ def login(client, make_token):
     """A session as the app starts it: a challenge, then the token and the device's signature over it."""
     devices: dict[int, Device] = {}
 
-    def do(tg: int) -> dict:
+    def do(tg: int, iat: int = 1) -> dict:
         dev = devices.setdefault(tg, Device())
         ch = client.post("/session/challenge").json()["challenge"]
         r = client.post("/session", json={
-            "token": make_token(tg, f"dev-{tg}"), "challenge": ch, "deviceKey": dev.public, "signature": dev.sign(ch),
+            "token": make_token(tg, f"dev-{tg}", iat), "challenge": ch, "deviceKey": dev.public, "signature": dev.sign(ch),
         })
         assert r.status_code == 200, r.text
         body = r.json()

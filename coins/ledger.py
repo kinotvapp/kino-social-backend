@@ -4,6 +4,7 @@ Earning: 1 coin per 10 minutes watched, at most DAILY_CAP coins per UTC day per 
 has it, to another account, as one transaction. Buying (a theme, for its author): a price, from a balance that covers it,
 to the author, once per item. The welcome gift: WELCOME_AMOUNT coins, once per account."""
 import re
+import time
 
 SECONDS_PER_COIN = 600
 DAILY_CAP = 20
@@ -150,22 +151,33 @@ def mark_gift_seen(db, account: str, notice_id: str, now_ms: int) -> None:
 
 
 # What an account owns, erased with it. The ledger is handled apart: its rows go, and other accounts' rows that name it lose the
-# name. coin_welcome_given is NOT here on purpose: it outlives the erase (see grant_welcome).
+# name. coin_welcome_given and coin_erased are NOT here on purpose: they outlive the erase (see grant_welcome, erase_locked).
 ACCOUNT_TABLES = ("coin_blocks", "coin_daily", "coin_devices", "coin_sessions", "coin_notices")
 
 
-def erase_account(db, account: str) -> bool:
+def erase_account(db, account: str, now_ms: int | None = None) -> bool:
     """Erases [account]: its balance and every ledger row of its own (watch credits, gifts and purchases, given or received),
     its watch reports, devices, sessions and seen notices. Rows of OTHER accounts stay, so nobody else's balance moves: a gift
     or a purchase this person paid stays with the receiver or author, and one paid to them stays spent by the payer, all with the
-    counterpart set to NULL. Returns whether there was anything to erase; an account that is already gone is not an error."""
+    counterpart set to NULL. Records when (coin_erased), so gate tokens signed before it no longer open a session.
+    Returns whether there was anything to erase; an account that is already gone is not an error."""
     with db.transaction() as tx:
         _lock(tx, account)
-        return erase_locked(tx, account)
+        return erase_locked(tx, account, now_ms)
 
 
-def erase_locked(tx, account: str) -> bool:
+def erased_at_s(db, account: str) -> int:
+    """When [account] was last erased, in epoch seconds (a gate token's iat unit); 0 when never."""
+    row = db.execute("SELECT erased_at_s FROM coin_erased WHERE account = ?", (account,)).fetchone()
+    return int(row["erased_at_s"]) if row else 0
+
+
+def erase_locked(tx, account: str, now_ms: int | None = None) -> bool:
     """erase_account's work, inside a transaction that already holds the account's lock."""
+    now_s = (now_ms if now_ms is not None else int(time.time() * 1000)) // 1000
+    tx.execute("INSERT INTO coin_erased (account, erased_at_s) VALUES (?, ?)"
+               " ON CONFLICT (account) DO UPDATE SET erased_at_s = GREATEST(coin_erased.erased_at_s, EXCLUDED.erased_at_s)",
+               (account, now_s))
     erased = tx.execute("DELETE FROM coin_ledger WHERE account = ?", (account,)).rowcount
     tx.execute("UPDATE coin_ledger SET counterpart = NULL WHERE counterpart = ?", (account,))
     for table in ACCOUNT_TABLES:

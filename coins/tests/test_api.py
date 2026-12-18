@@ -1,7 +1,12 @@
+import time
+
+import pytest
+
 from coins import ledger
 from coins.tests.conftest import Device
 
 W = ledger.WELCOME_AMOUNT
+LATER = int(time.time()) + 3600  # the iat of a token the bot signs after an erase made now
 
 
 def watch(client, who, block, seconds=600):
@@ -135,19 +140,24 @@ def test_delete_erases_the_account_and_its_sessions(client, login):
     assert client.get("/balance", headers=ana["headers"]).status_code == 401
 
 
-def test_delete_twice_the_app_way_answers_200_and_gives_no_second_welcome(client, login):
-    """The app retries a 401 by signing in again: that sign-in must work after an erase, must not give the welcome gift again,
-    and the erase of the fresh, empty account is 200."""
+def test_after_an_erase_old_tokens_open_nothing_and_a_new_link_starts_afresh(client, login):
+    """The person's other devices keep their gate tokens (they never expire): signing in with one must not bring the erased
+    account back. A token the bot signs after the erase (Telegram linked again) starts an empty account, with no second
+    welcome gift."""
     ana = login(1)
     assert client.get("/balance", headers=ana["headers"]).json()["balance"] == W
     assert client.post("/account/delete", json={}, headers=ana["headers"]).status_code == 200
-    assert client.post("/account/delete", json={}, headers=ana["headers"]).status_code == 401
-    again = login(1)
+    assert client.post("/account/delete", json={}, headers=ana["headers"]).status_code == 401  # the session went with it
+    with pytest.raises(AssertionError, match="account_erased"):
+        login(1)  # a device that still holds a token from before the erase
+    assert count(client, "coin_devices", ana["account"]) == 0 and count(client, "coin_ledger", ana["account"]) == 0
+    again = login(1, iat=LATER)
     assert again["account"] == ana["account"]
     assert client.get("/balance", headers=again["headers"]).json()["balance"] == 0
     assert client.get("/gift", headers=again["headers"]).json() == {"gift": None}
     assert client.post("/account/delete", json={}, headers=again["headers"]).status_code == 200
-    assert client.get("/balance", headers=login(1)["headers"]).json()["balance"] == 0
+    with pytest.raises(AssertionError, match="account_erased"):
+        login(1)  # still refused after a second erase
 
 
 def test_delete_refuses_a_missing_wrong_or_expired_session(client, login):
@@ -205,7 +215,7 @@ def test_delete_erases_purchases_and_anonymizes_the_other_side(client, login):
     ]
     assert client.get("/balance", headers=ben["headers"]).json()["balance"] == W + 30 - 20
     assert client.get("/purchases", headers=ben["headers"]).json() == {"items": ["theme:ana-plugin:mar"]}  # Ben keeps what he bought
-    again = login(1)
+    again = login(1, iat=LATER)
     assert client.get("/purchases", headers=again["headers"]).json() == {"items": []}
 
 
@@ -330,3 +340,36 @@ def test_delete_with_a_bearer_wins_over_a_proof(client, login, make_token):
     assert client.get("/balance", headers=ben["headers"]).json()["balance"] == W  # the proof's account is untouched
     r = client.post("/account/delete", json=body, headers={"Authorization": "Bearer nope"})
     assert r.status_code == 401 and r.json()["detail"] == "no_session"
+
+
+def test_a_proof_delete_with_a_token_from_before_the_erase_is_a_harmless_200(client, login, make_token):
+    """The deleting device retries with its old token: 200 {"deleted": false}. And if the person linked again meanwhile, that
+    old token must not erase the new account."""
+    dev = Device()
+    assert sign_in_on(client, make_token, 1, "dev-tv", dev).status_code == 200
+    r = client.post("/account/delete", json=proof_body(client, make_token, dev, 1, "dev-tv"))
+    assert r.status_code == 200 and r.json() == {"deleted": True}
+    r = client.post("/account/delete", json=proof_body(client, make_token, dev, 1, "dev-tv"))
+    assert r.status_code == 200 and r.json() == {"deleted": False}
+    r = client.post("/session", json=proof_body(client, make_token, dev, 1, "dev-tv"))
+    assert r.status_code == 401 and r.json()["detail"] == "account_erased"
+    fresh = login(1, iat=LATER)
+    assert client.post("/watch", json={"blockId": "block-new1", "seconds": 600}, headers=fresh["headers"]).json()["credited"] == 1
+    r = client.post("/account/delete", json=proof_body(client, make_token, dev, 1, "dev-tv"))
+    assert r.status_code == 200 and r.json() == {"deleted": False}
+    assert client.get("/balance", headers=fresh["headers"]).json()["balance"] == 1  # the new account is untouched
+
+
+def test_tokens_without_a_telegram_id_are_refused_cleanly(client, bot_key):
+    """Kinobot's Play review code (and tokens from before 2026-10-23) carry no tg: coins has no account for them."""
+    import json
+    from coins.tests.conftest import b64url
+    dev = Device()
+    payload = {"app": "com.arkiv.player.light", "device": "dev-review", "iat": 5, "sub": "x"}
+    head = b64url(json.dumps(payload).encode())
+    token = head + "." + b64url(bot_key.sign(head.encode("ascii")))
+    for path in ("/session", "/account/delete"):
+        ch = client.post("/session/challenge").json()["challenge"]
+        r = client.post(path, json={"token": token, "challenge": ch, "deviceKey": dev.public, "signature": dev.sign(ch)})
+        assert r.status_code == 401 and r.json()["detail"] == "bad_token", path
+    assert client.app.state.db.execute("SELECT COUNT(*) FROM coin_devices").fetchone()[0] == 0

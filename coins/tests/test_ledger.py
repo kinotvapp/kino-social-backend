@@ -187,3 +187,14 @@ def test_every_lookup_of_an_account_erase_can_use_an_index(clean):
         for sql, params in statements:
             plan = "\n".join(r[0] for r in conn.execute("EXPLAIN " + sql, params).fetchall())
             assert "Seq Scan" not in plan, (sql, plan)
+
+
+def test_an_erase_is_recorded_in_token_seconds_and_never_moves_back(clean):
+    assert ledger.erased_at_s(clean, A) == 0
+    ledger.erase_account(clean, A, 5_000_000)
+    assert ledger.erased_at_s(clean, A) == 5000
+    ledger.erase_account(clean, A, 9_000_000)
+    assert ledger.erased_at_s(clean, A) == 9000
+    ledger.erase_account(clean, A, 7_000_000)  # a clock step back keeps the later one
+    assert ledger.erased_at_s(clean, A) == 9000
+    assert ledger.erased_at_s(clean, B) == 0

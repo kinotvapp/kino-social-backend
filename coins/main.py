@@ -118,6 +118,10 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
         account = auth.account_id(app.state.secret, tg)
         with conn.transaction() as tx:
             ledger.lock_account(tx, account)  # two sign-ins of one account at once take turns instead of racing on coin_devices
+            # An erased account stays erased: a token the bot signed before the erase (the person's other devices still hold
+            # theirs, and tokens never expire) opens nothing. Linking Telegram again signs a newer one, which starts afresh.
+            if iat <= ledger.erased_at_s(tx, account):
+                raise HTTPException(401, "account_erased")
             bound = tx.execute("SELECT device_key, bound_iat FROM coin_devices WHERE account = ? AND device_hash = ?",
                                (account, device_hash)).fetchone()
             if bound is None:
@@ -202,7 +206,8 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
         - no bearer, and the sign-in proof /session takes in the body ({token, challenge, deviceKey, signature, author,
           codeHash}). It never binds the device and the device cap does not apply, so a person whose account is full can
           still erase it from a new install. A device already bound to another key is refused as /session refuses it.
-        200 {"deleted": bool}: false when there was nothing to erase, so a repeat is fine."""
+        200 {"deleted": bool}: false when there was nothing to erase, so a repeat is fine. Every erase is recorded: from then on
+        /session refuses tokens signed before it (401 account_erased)."""
         if request.headers.get("authorization", "").lower().startswith("bearer "):
             return {"deleted": ledger.erase_account(app.state.db, current_account(request))}
         _login_gate(request)
@@ -211,6 +216,10 @@ def create_app(database, *, public_key_b64: str = auth.PUBLIC_KEY_B64, secret: b
         account = auth.account_id(app.state.secret, tg)
         with app.state.db.transaction() as tx:
             ledger.lock_account(tx, account)
+            # A token from before the last erase: its erase was done already (a retry), and whatever the account holds now was
+            # made later, with a newer token, so it is not this token's to erase.
+            if iat <= ledger.erased_at_s(tx, account):
+                return {"deleted": False}
             bound = tx.execute("SELECT device_key, bound_iat FROM coin_devices WHERE account = ? AND device_hash = ?",
                                (account, device_hash)).fetchone()
             # A copied token with some other key must not erase what the install that holds the bound key owns.
